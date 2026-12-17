@@ -114,6 +114,12 @@ interface OrderBuilderOptions {
   predictAccount?: Address;
   generateSalt?: () => string;
   logLevel?: LogLevel;
+  /**
+   * Node to read and write through, used when the signer carries no provider of its own.
+   * Defaults to the chain's public endpoint, which is a pool of nodes at differing heights,
+   * so a read taken right after a write can be served the older state.
+   */
+  provider?: AbstractProvider;
 }
 
 /**
@@ -167,7 +173,7 @@ export class OrderBuilder {
     let signerWallet = signer;
 
     if (signerWallet) {
-      const provider = signerWallet.provider ?? ProviderByChainId[chainId];
+      const provider = signerWallet.provider ?? options?.provider ?? ProviderByChainId[chainId];
       const multicallProvider = MulticallWrapper.wrap(provider as AbstractProvider);
 
       if (!signerWallet.provider) {

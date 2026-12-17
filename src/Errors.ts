@@ -14,8 +14,8 @@ export class InvalidQuantityError extends Error {
 
 export class InvalidExpirationError extends Error {
   public readonly name = "InvalidExpirationError";
-  constructor() {
-    super("Invalid expiration. Must be in the future.");
+  constructor(message?: string) {
+    super(message ?? "Invalid expiration. Must be in the future.");
   }
 }
 

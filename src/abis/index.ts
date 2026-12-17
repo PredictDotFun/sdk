@@ -6,3 +6,6 @@ export { default as YieldBearingConditionalTokensAbi } from "./YieldBearingCondi
 export { default as ERC20Abi } from "./ERC20.json";
 export { default as KernelAbi } from "./Kernel.json";
 export { default as ECDSAValidatorAbi } from "./ECDSAValidator.json";
+export { default as PredictExchangeAbi } from "./PredictExchange.json";
+export { default as PredictPositionAbi } from "./PredictPosition.json";
+export { default as PredictGatewayAbi } from "./PredictGateway.json";

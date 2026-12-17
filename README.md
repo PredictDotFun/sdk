@@ -15,6 +15,7 @@ A TypeScript SDK to help developers interface with the Predict's protocol.
 - [How to check USDT balance](#how-to-check-usdt-balance)
 - [How to interface with contracts](#how-to-interface-with-contracts)
 - [How to cancel orders](#how-to-cancel-orders)
+- [How to trade on the Predict exchange](#how-to-trade-on-the-predict-exchange)
 - [License](#license)
 
 ## How to install the SDK
@@ -851,6 +852,120 @@ async function cancelOrdersHelper(orderBuilder: OrderBuilder) {
   const success =
     regResult.success && negRiskResult.success && regYieldBearingResult.success && negRiskYieldBearingResult.success;
 }
+```
+
+## How to trade on the Predict exchange
+
+Markets trade on one of two protocols, given by their category's `protocol` field in the API:
+
+- `LEGACY`: the CTF exchanges, traded with the `OrderBuilder` as described above.
+- `PREDICT`: the Predict exchange, traded with the `PredictOrderBuilder` and the `/v2/orders` API.
+
+A BUY needs a USDT allowance to the exchange, set below via `runApprovals`. A SELL needs no approval.
+
+```typescript
+import { Wallet } from "ethers";
+import {
+  ChainId,
+  PredictApprovalOperation,
+  PredictOrderBuilder,
+  PredictOrderStrategy,
+  SelfTradePrevention,
+  Side,
+  TimeInForce,
+} from "@predictdotfun/sdk";
+
+async function main() {
+  const signer = new Wallet(process.env.WALLET_PRIVATE_KEY);
+  // Pass `{ predictAccount }` to trade from a Predict account, as with the `OrderBuilder`
+  const builder = await PredictOrderBuilder.make(ChainId.BnbMainnet, signer);
+
+  // Set the approvals a BUY needs (a SELL needs none)
+  await builder.runApprovals(builder.getApprovalSteps({ operation: PredictApprovalOperation.TRADE, side: Side.BUY }));
+
+  const amounts = builder.getLimitOrderAmounts({
+    side: Side.BUY,
+    pricePerShareWei: 400000000000000000n, // 0.4 USDT (in wei)
+    quantityWei: 10000000000000000000n, // 10 shares (in wei)
+  });
+
+  const order = builder.buildOrder(PredictOrderStrategy.LIMIT, {
+    side: Side.BUY,
+    positionId: "OUTCOME_POSITION_ID", // The outcome's `positionId` from the API
+    makerAmount: amounts.makerAmount,
+    takerAmount: amounts.takerAmount,
+  });
+
+  const signedOrder = await builder.signTypedDataOrder(builder.buildTypedData(order));
+
+  // The body for `POST /v2/orders`. MARKET orders use `TimeInForce.IOC` or `TimeInForce.FOK`,
+  // with the amounts from `getMarketOrderAmounts` and the order built with `PredictOrderStrategy.MARKET`.
+  const body = builder.buildCreateOrderBody(signedOrder, amounts, {
+    timeInForce: TimeInForce.GTD,
+    selfTradePrevention: SelfTradePrevention.CANCEL_MAKER,
+  });
+}
+```
+
+Remove orders via `POST /v2/orders/remove`. To cancel on-chain instead, pass the signed orders to `builder.cancelOrders(orders)`; the cancellation takes effect after a short block delay.
+
+### Fees on the Predict exchange
+
+Each side of a fill pays `rate × (p(1 - p))^feeExponent` per share, in USDT, where `p` is the fill's price and `rate` is the market's `feeRateBps` for the taker or `makerFeeBps` for the maker. A buyer pays the fee on top of what the order spends, and a seller has it taken from the proceeds. The fee is not part of the signed order, so `getMarketOrderAmounts` and `getLimitOrderAmounts` leave it out.
+
+To place a buy, the balance must cover `makerAmount` plus the most fee the order could ever be charged, which `getPredictMaxFee` returns. An order that may take could fill as low as the book's lowest price, so with a `feeExponent` of 1 it holds nearly the full rate whatever the book's price. Only the actual fee is charged when it fills.
+
+The fee helpers take the market's fee parameters as `GET /markets` returns them. A referred wallet pays a discounted taker rate. Pass `takerFeeBps` from `GET /v2/orders/fee-estimate` as `feeRateBps` to price its fees exactly.
+
+```typescript
+import { getPredictMaxFee, TimeInForce } from "@predictdotfun/sdk";
+
+const fees = market; // `feeRateBps`, `makerFeeBps`, `feeExponent` and `decimalPrecision` from `GET /markets`
+
+// A MARKET buy where the 50 USDT is the total to spend, fee included
+const amounts = builder.getMarketBuyAmountsWithFee(
+  { side: Side.BUY, valueWei: 50000000000000000000n, slippageBps: 100n },
+  book,
+  fees,
+);
+// amounts.feeWei: the estimated fee at the book's current prices
+// amounts.maxFeeWei: the most it can be charged, held on top of `makerAmount` when the order is created
+
+// The largest MARKET buy the whole balance can place, if you have no other open bids in the market
+const maxAmounts = builder.getMaxMarketBuyAmounts(await builder.balanceOf(), book, fees, { slippageBps: 100n });
+
+// What a LIMIT buy holds on top of its `makerAmount`
+const limitAmounts = builder.getLimitOrderAmounts({ side: Side.BUY, pricePerShareWei, quantityWei });
+const held = getPredictMaxFee(fees, { ...limitAmounts, timeInForce: TimeInForce.GTD });
+```
+
+`getMaxMarketBuyAmounts` doesn't account for your open orders. When the order is created, the API also counts what your other open bids in the same market reserve, on either outcome, so an order sized from the whole balance can be rejected with `create_order_insufficient_collateral_balance`. Subtract what they reserve from the balance you pass.
+
+### Split, merge, convert, reduce and redeem
+
+Every operation needs an authorization: from `POST /v1/gateway/authorize` for the same operation, id and amount, or for `redeem` from `POST /v1/gateway/authorize/redeem` for the same batches. The Gateway always checks it on the operations that create positions (split, the set splits, `convertNo`), but on the exits (merge, the set merges, `reduce`, `redeem`) only while its `signatureRequired()` is on; while it is off, the exits can be called without one. A split also needs the `PredictApprovalOperation.SPLIT` approval.
+
+```typescript
+import { GatewayOperation, getConditionId, groupRedemptions } from "@predictdotfun/sdk";
+
+const conditionId = getConditionId(positionId); // `getCategoryId` for the YES and NO set operations
+const amount = 10000000000000000000n; // 10 USDT (in wei)
+
+// The response of `POST /v1/gateway/authorize` with
+// `{ operation: GatewayOperation.SPLIT, id: conditionId.toString(), amount: amount.toString() }`
+const auth = { validFrom, refBlock, nonce, signature };
+
+await builder.split(conditionId, amount, auth);
+
+// A stack position settles with `GatewayOperation.REDUCE`, its position id and amount
+await builder.reduce(stackPositionId, amount, reduceAuth);
+
+// Redemptions can span markets. The authorization is for their grouping into the Gateway's batches
+const redemptions = [{ positionId, amount }];
+const { positionIds, amounts } = groupRedemptions(redemptions);
+// The response of `POST /v1/gateway/authorize/redeem` with
+// `{ positionIds: positionIds.map((batch) => batch.map(String)), amounts: amounts.map((batch) => batch.map(String)) }`
+await builder.redeem(redemptions, redeemAuth);
 ```
 
 ## License
